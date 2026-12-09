@@ -1,29 +1,34 @@
 <#
 .SYNOPSIS
-    Installiert cloudflared + GnuPG auf Windows Server, erstellt ein temporäres
-    GPG-Schlüsselpaar, gibt den öffentlichen Schlüssel aus, nimmt den
-    verschlüsselten Tunnel-Token entgegen und richtet cloudflared als
-    automatisch startenden Windows-Dienst ein.
+    Installs cloudflared and GnuPG on Windows Server, creates a temporary
+    GPG key pair, prints the public key, accepts the encrypted tunnel token
+    and sets up cloudflared as an automatically starting Windows service.
 
-.ABLAUF
-    1. cloudflared (MSI von GitHub) installieren
-    2. Gpg4win (GnuPG) installieren
-    3. Temporäres Schlüsselpaar in einem eigenen, isolierten GNUPGHOME erzeugen
-    4. Öffentlichen Schlüssel anzeigen (+ als Datei auf dem Desktop ablegen)
-    5. Verschlüsselte Nachricht (mit dem Token) einfügen lassen
-    6. Entschlüsseln, Token extrahieren
-    7. "cloudflared service install <token>" -> Dienst auf Automatisch,
-       Neustart bei Absturz, starten
-    8. Privaten Schlüssel und alle Temp-Dateien löschen
+.DESCRIPTION
+    1. Install cloudflared (MSI from GitHub)
+    2. Install Gpg4win (GnuPG)
+    3. Generate a temporary key pair in its own isolated GNUPGHOME
+    4. Show the public key (and save it as a file on the desktop)
+    5. Prompt for the encrypted message containing the token
+    6. Decrypt it and extract the token
+    7. "cloudflared service install <token>" -> set the service to automatic,
+       restart on failure, start it
+    8. Delete the private key and all temporary files
 
-.AUF DER ANDEREN SEITE (wer den Token hat):
-    gpg --import server-pubkey.asc
-    echo -n "eyJ...TOKEN..." | gpg --armor --encrypt --trust-model always -r "cloudflared-setup@<HOSTNAME>"
-    -> Ausgabe (-----BEGIN PGP MESSAGE----- ... -----END PGP MESSAGE-----)
-       komplett in dieses Script einfügen.
+    ON THE OTHER SIDE (whoever holds the token):
+        gpg --import cloudflared-pubkey-<HOSTNAME>.asc
+        echo -n "eyJ...TOKEN..." | gpg --armor --encrypt --trust-model always -r "cloudflared-setup@<hostname>"
+        -> Paste the full output (-----BEGIN PGP MESSAGE----- ... -----END PGP MESSAGE-----)
+           into this script.
+
+.PARAMETER SkipCloudflaredInstall
+    Skip the cloudflared installation (cloudflared must already be present).
+
+.PARAMETER SkipGpgInstall
+    Skip the GnuPG installation (gpg must already be present).
 
 .NOTES
-    Als Administrator ausführen:
+    Run as Administrator:
     powershell.exe -ExecutionPolicy Bypass -File .\Install-CloudflaredTunnel.ps1
 #>
 
@@ -35,7 +40,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$ProgressPreference    = 'SilentlyContinue'   # macht Invoke-WebRequest in PS 5.1 massiv schneller
+$ProgressPreference    = 'SilentlyContinue'   # makes Invoke-WebRequest much faster in PS 5.1
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 $WorkDir     = Join-Path $env:TEMP ("cf-setup-" + [guid]::NewGuid().ToString('N'))
@@ -44,7 +49,7 @@ $KeyUid      = "cloudflared-setup@$($env:COMPUTERNAME.ToLower())"
 $ServiceName = 'Cloudflared'
 
 New-Item -ItemType Directory -Path $WorkDir, $GpgHome -Force | Out-Null
-# Leere Passphrase über Datei (PS 5.1 verschluckt leere Strings bei nativen Aufrufen)
+# Empty passphrase via file (PS 5.1 drops empty strings when calling native programs)
 $EmptyPass = Join-Path $WorkDir 'empty.pass'
 [IO.File]::WriteAllText($EmptyPass, '')
 
@@ -75,74 +80,74 @@ function Get-GpgPath {
 }
 
 function Invoke-Gpg {
-    # Ruft gpg mit isoliertem Home auf und prüft den Exit-Code
+    # Runs gpg against the isolated home directory and checks the exit code
     param([string[]]$GpgArgs)
     $all = @('--homedir', $GpgHome, '--batch', '--yes', '--quiet') + $GpgArgs
     $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
     $out = & $script:Gpg @all 2>$null
     $code = $LASTEXITCODE
     $ErrorActionPreference = $old
-    if ($code -ne 0) { throw "gpg $($GpgArgs -join ' ') ist fehlgeschlagen (Exit-Code $code)." }
+    if ($code -ne 0) { throw "gpg $($GpgArgs -join ' ') failed (exit code $code)." }
     return $out
 }
 
 try {
     # ------------------------------------------------------------------ 1
-    Write-Step "cloudflared installieren"
+    Write-Step "Installing cloudflared"
     $Cloudflared = Get-CloudflaredPath
     if ($Cloudflared -or $SkipCloudflaredInstall) {
-        Write-Host "cloudflared bereits vorhanden: $Cloudflared"
+        Write-Host "cloudflared already present: $Cloudflared"
     } else {
         $arch = if ([Environment]::Is64BitOperatingSystem) { 'amd64' } else { '386' }
         $msiUrl  = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-$arch.msi"
         $msiPath = Join-Path $WorkDir 'cloudflared.msi'
-        Write-Host "Lade $msiUrl ..."
+        Write-Host "Downloading $msiUrl ..."
         Invoke-WebRequest -Uri $msiUrl -OutFile $msiPath -UseBasicParsing
         $p = Start-Process msiexec.exe -ArgumentList "/i `"$msiPath`" /qn /norestart" -Wait -PassThru
-        if ($p.ExitCode -notin 0, 3010) { throw "cloudflared-MSI fehlgeschlagen (Exit-Code $($p.ExitCode))." }
+        if ($p.ExitCode -notin 0, 3010) { throw "cloudflared MSI failed (exit code $($p.ExitCode))." }
         $Cloudflared = Get-CloudflaredPath
-        if (-not $Cloudflared) { throw "cloudflared.exe nach der Installation nicht gefunden." }
+        if (-not $Cloudflared) { throw "cloudflared.exe not found after installation." }
     }
     & $Cloudflared --version
 
     # ------------------------------------------------------------------ 2
-    Write-Step "GnuPG (Gpg4win) installieren"
+    Write-Step "Installing GnuPG (Gpg4win)"
     $script:Gpg = Get-GpgPath
     if ($script:Gpg -or $SkipGpgInstall) {
-        Write-Host "gpg bereits vorhanden: $script:Gpg"
+        Write-Host "gpg already present: $script:Gpg"
     } else {
         $installed = $false
-        # Variante A: winget (auf neueren Servern vorhanden)
+        # Option A: winget (available on newer servers)
         if (Get-Command winget.exe -ErrorAction SilentlyContinue) {
-            Write-Host "Installiere via winget ..."
+            Write-Host "Installing via winget ..."
             & winget.exe install --id GnuPG.Gpg4win -e --silent --accept-package-agreements --accept-source-agreements --scope machine
             $installed = [bool](Get-GpgPath)
         }
-        # Variante B: Aktuelle Version von gpg4win.org ermitteln und direkt laden
+        # Option B: look up the current version on gpg4win.org and download it directly
         if (-not $installed) {
-            Write-Host "Ermittle aktuelle Gpg4win-Version ..."
+            Write-Host "Looking up the current Gpg4win version ..."
             $page = (Invoke-WebRequest -Uri 'https://www.gpg4win.org/thanks-for-download.html' -UseBasicParsing).Content
             $m = [regex]::Match($page, 'gpg4win-(\d+\.\d+\.\d+)\.exe')
-            if (-not $m.Success) { throw "Konnte die aktuelle Gpg4win-Version nicht ermitteln." }
+            if (-not $m.Success) { throw "Could not determine the current Gpg4win version." }
             $exeName = "gpg4win-$($m.Groups[1].Value).exe"
             $exePath = Join-Path $WorkDir $exeName
-            Write-Host "Lade https://files.gpg4win.org/$exeName ..."
+            Write-Host "Downloading https://files.gpg4win.org/$exeName ..."
             Invoke-WebRequest -Uri "https://files.gpg4win.org/$exeName" -OutFile $exePath -UseBasicParsing
             $p = Start-Process $exePath -ArgumentList '/S' -Wait -PassThru
-            if ($p.ExitCode -ne 0) { throw "Gpg4win-Installer fehlgeschlagen (Exit-Code $($p.ExitCode))." }
+            if ($p.ExitCode -ne 0) { throw "Gpg4win installer failed (exit code $($p.ExitCode))." }
         }
         $script:Gpg = Get-GpgPath
-        if (-not $script:Gpg) { throw "gpg.exe nach der Installation nicht gefunden." }
+        if (-not $script:Gpg) { throw "gpg.exe not found after installation." }
     }
     & $script:Gpg --version | Select-Object -First 1
 
     # ------------------------------------------------------------------ 3
-    Write-Step "Temporäres Schlüsselpaar erzeugen ($KeyUid)"
-    # Ohne Passphrase, gültig 1 Tag – der Schlüssel wird am Ende ohnehin gelöscht.
+    Write-Step "Generating temporary key pair ($KeyUid)"
+    # No passphrase, valid for 1 day - the key is deleted at the end anyway.
     Invoke-Gpg @('--pinentry-mode','loopback','--passphrase-file',$EmptyPass,'--quick-gen-key',$KeyUid,'default','default','1d') | Out-Null
 
     # ------------------------------------------------------------------ 4
-    Write-Step "Öffentlicher Schlüssel"
+    Write-Step "Public key"
     $pubKey = (Invoke-Gpg @('--armor','--export',$KeyUid)) -join "`r`n"
     $fpr    = (Invoke-Gpg @('--with-colons','--fingerprint',$KeyUid) |
                Where-Object { $_ -like 'fpr:*' } | Select-Object -First 1).Split(':')[9]
@@ -154,16 +159,16 @@ try {
     Write-Host $pubKey -ForegroundColor Yellow
     Write-Host ""
     Write-Host "Fingerprint : $fpr"
-    Write-Host "Gespeichert : $pubFile"
+    Write-Host "Saved to    : $pubFile"
     Write-Host ""
-    Write-Host "So verschlüsselt die Gegenseite den Token:" -ForegroundColor Green
+    Write-Host "How the other side encrypts the token:" -ForegroundColor Green
     Write-Host "  gpg --import cloudflared-pubkey-$env:COMPUTERNAME.asc"
     Write-Host "  echo -n `"<TOKEN>`" | gpg --armor --encrypt --trust-model always -r `"$KeyUid`""
 
     # ------------------------------------------------------------------ 5
-    Write-Step "Verschlüsselte Nachricht einfügen"
-    Write-Host "Füge den kompletten Block ein (inkl. -----BEGIN/END PGP MESSAGE-----)."
-    Write-Host "Das Einlesen endet automatisch nach der END-Zeile."
+    Write-Step "Paste the encrypted message"
+    Write-Host "Paste the complete block (including -----BEGIN/END PGP MESSAGE-----)."
+    Write-Host "Input ends automatically after the END line."
     $lines = New-Object System.Collections.Generic.List[string]
     do {
         $line = Read-Host
@@ -175,35 +180,35 @@ try {
     Set-Content -Path $encFile -Value ($lines -join "`n") -Encoding ASCII
 
     # ------------------------------------------------------------------ 6
-    Write-Step "Entschlüsseln"
+    Write-Step "Decrypting"
     Invoke-Gpg @('--pinentry-mode','loopback','--passphrase-file',$EmptyPass,'--output',$decFile,'--decrypt',$encFile) | Out-Null
     $plain = (Get-Content -Path $decFile -Raw).Trim()
 
-    # Akzeptiert nur den Token ODER den ganzen Befehl aus dem Dashboard
+    # Accepts either the bare token OR the full install command from the dashboard
     $tm = [regex]::Match($plain, 'eyJ[A-Za-z0-9+/=_-]{20,}')
     $Token = if ($tm.Success) { $tm.Value } else { ($plain -split '\s+')[-1] }
     if ([string]::IsNullOrWhiteSpace($Token) -or $Token.Length -lt 40) {
-        throw "Entschlüsselter Inhalt sieht nicht nach einem Tunnel-Token aus."
+        throw "Decrypted content does not look like a tunnel token."
     }
-    Write-Host "Token erhalten ($($Token.Length) Zeichen, beginnt mit $($Token.Substring(0,8))...)."
+    Write-Host "Token received ($($Token.Length) characters, starts with $($Token.Substring(0,8))...)."
 
     # ------------------------------------------------------------------ 7
-    Write-Step "cloudflared als Dienst einrichten"
+    Write-Step "Setting up cloudflared as a service"
     if (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) {
-        Write-Host "Vorhandener Dienst wird ersetzt ..."
+        Write-Host "Replacing existing service ..."
         Stop-Service -Name $ServiceName -Force -ErrorAction SilentlyContinue
         & $Cloudflared service uninstall | Out-Null
         Start-Sleep -Seconds 3
     }
 
     & $Cloudflared service install $Token
-    if ($LASTEXITCODE -ne 0) { throw "cloudflared service install fehlgeschlagen (Exit-Code $LASTEXITCODE)." }
+    if ($LASTEXITCODE -ne 0) { throw "cloudflared service install failed (exit code $LASTEXITCODE)." }
     Remove-Variable Token, plain -ErrorAction SilentlyContinue
 
-    # Automatischer Start + verzögerter Start (Netzwerk ist dann sicher oben)
+    # Automatic start, delayed so the network is guaranteed to be up
     Set-Service -Name $ServiceName -StartupType Automatic
     & sc.exe config $ServiceName start= delayed-auto | Out-Null
-    # Bei Absturz automatisch neu starten (5s, 10s, 30s; Zähler nach 1 Tag zurücksetzen)
+    # Restart automatically on failure (5s, 10s, 30s; reset the counter after 1 day)
     & sc.exe failure $ServiceName reset= 86400 actions= restart/5000/restart/10000/restart/30000 | Out-Null
     & sc.exe failureflag $ServiceName 1 | Out-Null
 
@@ -211,12 +216,12 @@ try {
     Start-Sleep -Seconds 5
     Get-Service -Name $ServiceName | Format-Table Name, Status, StartType -AutoSize
 
-    Write-Host "Fertig. Der Tunnel läuft jetzt als Dienst und startet mit Windows automatisch." -ForegroundColor Green
-    Write-Host "Status im Cloudflare-Dashboard prüfen: Zero Trust > Networks > Tunnels (sollte 'Healthy' sein)."
+    Write-Host "Done. The tunnel now runs as a service and starts automatically with Windows." -ForegroundColor Green
+    Write-Host "Check the status in the Cloudflare dashboard: Zero Trust > Networks > Tunnels (should be 'Healthy')."
 }
 finally {
     # ------------------------------------------------------------------ 8
-    Write-Step "Aufräumen (privater Schlüssel + Temp-Dateien)"
+    Write-Step "Cleaning up (private key + temporary files)"
     if ($script:Gpg) {
         $gpgconf = Join-Path (Split-Path $script:Gpg) 'gpgconf.exe'
         if (Test-Path $gpgconf) { & $gpgconf --homedir $GpgHome --kill all 2>$null | Out-Null }
@@ -224,8 +229,8 @@ finally {
     Start-Sleep -Seconds 1
     Remove-Item -Path $WorkDir -Recurse -Force -ErrorAction SilentlyContinue
     if (Test-Path $WorkDir) {
-        Write-Warning "Konnte $WorkDir nicht vollständig löschen – bitte manuell entfernen."
+        Write-Warning "Could not fully delete $WorkDir - please remove it manually."
     } else {
-        Write-Host "Temporäres Schlüsselpaar und Dateien gelöscht."
+        Write-Host "Temporary key pair and files deleted."
     }
 }
